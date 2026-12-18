@@ -1,7 +1,25 @@
 import os
+import sys
 import csv
 import time
 from datetime import datetime
+
+
+# Pasta base: onde está o .exe (quando empacotado) ou o .py (quando rodando normal).
+# Dentro de um .exe, __file__ aponta para uma pasta temporária, por isso usamos
+# sys.executable quando o programa está "congelado" (frozen) pelo PyInstaller.
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def pausar_antes_de_sair():
+    # Mantém a janela aberta quando o programa é executado com duplo-clique (.exe)
+    try:
+        input("\nPressione ENTER para sair...")
+    except Exception:
+        pass
 
 from webdriver_manager.chrome import ChromeDriverManager
 from selenium import webdriver
@@ -16,10 +34,10 @@ from anticaptchaofficial.imagecaptcha import imagecaptcha
 # ====================== CONFIGURAÇÕES ======================
 CHAVE_API = os.environ.get("ANTICAPTCHA_KEY", "0c0ae81401740c523c7d9422af7ff434")
 LINK = "https://efisc.sefaz.ba.gov.br/efiscalizacao/jsp/login/login.jsf"
-ARQUIVO_CSV = "credenciais.csv"
+ARQUIVO_CSV = os.path.join(BASE_DIR, "credenciais.csv")
 
-# Pasta onde os PDFs do Resumo Fiscal serão baixados
-PASTA_DOWNLOAD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdfs")
+# Pasta onde os PDFs do Resumo Fiscal serão baixados (ao lado do .exe/.py)
+PASTA_DOWNLOAD = os.path.join(BASE_DIR, "pdfs")
 os.makedirs(PASTA_DOWNLOAD, exist_ok=True)
 
 # O CNPJ de cada credencial vem da planilha (coluna "cnpj").
@@ -39,7 +57,7 @@ CAPTCHA_CASE_SENSITIVE  = True    # True se diferenciar maiúsculas/minúsculas
 CAPTCHA_SOMENTE_NUMEROS = False   # True se o captcha tiver só números
 TEMPO_ESPERA   = 20
 PAUSA_MAX      = 30               # pausa máxima (segundos) entre tentativas de login
-MAX_TENTATIVAS = 5               # máximo de tentativas por credencial (cada uma gasta 1 captcha)
+MAX_TENTATIVAS = 3               # máximo de tentativas por credencial (cada uma gasta 1 captcha)
 # ===========================================================
 
 # --- Solucionador de captcha ---
@@ -52,6 +70,12 @@ if CAPTCHA_SOMENTE_NUMEROS:
     solver.set_numeric(1)
 
 # --- Lê as credenciais do CSV (cabeçalho: login,senha) ---
+if not os.path.exists(ARQUIVO_CSV):
+    print(f"Não encontrei o arquivo: {ARQUIVO_CSV}")
+    print("Coloque o 'credenciais.csv' na MESMA pasta deste programa.")
+    pausar_antes_de_sair()
+    raise SystemExit
+
 credenciais = []
 with open(ARQUIVO_CSV, newline="", encoding="utf-8-sig") as f:
     amostra = f.read(1024)
@@ -74,6 +98,7 @@ with open(ARQUIVO_CSV, newline="", encoding="utf-8-sig") as f:
 
 if not credenciais:
     print("Nenhuma credencial encontrada em", ARQUIVO_CSV)
+    pausar_antes_de_sair()
     raise SystemExit
 
 # --- Preenche um campo lidando com máscaras JS ---
@@ -137,6 +162,60 @@ def ler_mensagem_erro(driver):
     return " | ".join(dict.fromkeys(textos))
 
 
+# --- Monta e salva o relatório final (console + arquivos) ---
+def salvar_relatorio(resultados):
+    oks = [r for r in resultados if r["status"] == "OK"]
+    falhas = [r for r in resultados if r["status"] != "OK"]
+
+    linhas = []
+    linhas.append("=" * 60)
+    linhas.append("RELATÓRIO - RESUMO FISCAL COMPLETO")
+    linhas.append("Data: " + datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
+    linhas.append(f"Total: {len(resultados)}  |  OK: {len(oks)}  |  Falhas: {len(falhas)}")
+    linhas.append("=" * 60)
+    linhas.append("")
+    linhas.append("--- OK (concluídos, pode retirar da lista) ---")
+    if oks:
+        for r in oks:
+            linhas.append(f"  {r['login']} - {r['empresa'] or '(sem empresa)'}  ->  {r['detalhe']}")
+    else:
+        linhas.append("  (nenhum)")
+    linhas.append("")
+    linhas.append("--- FALHAS (rodar novamente) ---")
+    if falhas:
+        for r in falhas:
+            linhas.append(f"  {r['login']} - {r['empresa'] or '(sem empresa)'}  ->  {r['detalhe']}")
+    else:
+        linhas.append("  (nenhuma)")
+    linhas.append("")
+
+    texto = "\n".join(linhas)
+    print("\n" + texto)
+
+    # salva o relatório em .txt (ao lado do .exe/.py)
+    caminho_txt = os.path.join(BASE_DIR, "relatorio_resumo_fiscal.txt")
+    try:
+        with open(caminho_txt, "w", encoding="utf-8") as fr:
+            fr.write(texto)
+        print(f"Relatório salvo em: {caminho_txt}")
+    except Exception as e:
+        print("Não consegui salvar o relatório:", e)
+
+    # gera um CSV só com as falhas (mesmo formato do credenciais.csv),
+    # para você rodar de novo apenas as que faltaram
+    if falhas:
+        caminho_falhas = os.path.join(BASE_DIR, "credenciais_falhas.csv")
+        try:
+            with open(caminho_falhas, "w", newline="", encoding="utf-8-sig") as fc:
+                w = csv.writer(fc)
+                w.writerow(["login", "senha", "cnpj", "empresa"])
+                for r in falhas:
+                    w.writerow([r["login"], r["senha"], r["cnpj"], r["empresa"]])
+            print(f"CSV só com as falhas salvo em: {caminho_falhas}")
+        except Exception as e:
+            print("Não consegui salvar o CSV de falhas:", e)
+
+
 # --- Abre o navegador (configurado para baixar PDFs na PASTA_DOWNLOAD) ---
 opcoes = Options()
 opcoes.add_experimental_option("prefs", {
@@ -149,10 +228,14 @@ navegador = webdriver.Chrome(
 )
 espera = WebDriverWait(navegador, TEMPO_ESPERA)
 
+resultados = []   # guarda o resultado de cada credencial para o relatório final
+
 try:
     for login, senha, cnpj, empresa in credenciais:
         print(f"\n--- Credencial: {login} (CNPJ: {cnpj}) ---")
         sucesso = False
+        status_final = "FALHA"      # vira "OK" só quando o PDF é salvo
+        detalhe_final = "não concluído"
 
         tentativa = 0
         while not sucesso and tentativa < MAX_TENTATIVAS:   # tenta login/senha/captcha
@@ -302,6 +385,8 @@ try:
                                 destino = f"{base} ({login}){ext}"
                             os.replace(baixado, destino)
                             print(f"[{login}] PDF salvo como: {os.path.basename(destino)}")
+                            status_final = "OK"
+                            detalhe_final = os.path.basename(destino)
 
                             # Apaga qualquer outro arquivo que o download tenha deixado (sobra)
                             for f in set(os.listdir(PASTA_DOWNLOAD)) - antes - {os.path.basename(destino)}:
@@ -312,8 +397,10 @@ try:
                                     pass
                         else:
                             print(f"[{login}] Não encontrei o PDF baixado em {PASTA_DOWNLOAD}")
+                            detalhe_final = "logou mas não gerou/baixou o PDF"
 
                     except Exception as e_cnpj:
+                        detalhe_final = "erro ao preencher CNPJ / clicar em Pesquisar"
                         print(f"[{login}] Não achei o campo de CNPJ / botão Pesquisar:", e_cnpj)
                         print("\n===== CAMPOS, BOTÕES E LINKS DA PÁGINA (mande isto pro Claude) =====")
                         for inp in navegador.find_elements(By.TAG_NAME, "input"):
@@ -327,6 +414,7 @@ try:
                         print("====================================================================\n")
 
                 except Exception as e_menu:
+                    detalhe_final = "logou mas não achou os menus Relatório/Resumo Fiscal"
                     print(f"[{login}] Não achei os menus:", e_menu)
                     # DIAGNÓSTICO: imprime todos os links visíveis da página
                     print("\n===== LINKS / MENUS DA PÁGINA (mande isto pro Claude) =====")
@@ -368,12 +456,26 @@ try:
                 # o while repete até sucesso ou atingir MAX_TENTATIVAS
 
         if not sucesso:
+            detalhe_final = f"login não efetuado após {MAX_TENTATIVAS} tentativas"
             print(f"[{login}] Não consegui entrar após {MAX_TENTATIVAS} tentativas — pulando esta credencial")
+
+        # registra o resultado desta credencial para o relatório final
+        resultados.append({
+            "login": login, "senha": senha, "cnpj": cnpj, "empresa": empresa,
+            "status": status_final, "detalhe": detalhe_final,
+        })
 
         print(f"[{login}] Indo para a próxima credencial...")
         time.sleep(2)
 
+    print("\n=== Concluído! PDFs salvos na pasta:", PASTA_DOWNLOAD, "===")
+    salvar_relatorio(resultados)
+
 finally:
-    navegador.quit()
+    try:
+        navegador.quit()
+    except Exception:
+        pass
     if os.path.exists("captcha.png"):
         os.remove("captcha.png")
+    pausar_antes_de_sair()
